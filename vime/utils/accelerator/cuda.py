@@ -6,26 +6,11 @@ from typing import Any
 
 import torch
 
-from .base import WeightCheckerWorkerMixin
 from .torch_accelerator import TorchAccelerator
-
-_WEIGHT_CHECKER_WORKER = "CudaWeightCheckerWorker"
-
-
-def __getattr__(name: str) -> type:
-    """Load the native Worker when vLLM resolves the configured class name."""
-    if name != _WEIGHT_CHECKER_WORKER:
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-    from vllm.v1.worker.gpu_worker import Worker
-
-    checker = type(name, (WeightCheckerWorkerMixin, Worker), {"__module__": __name__})
-    return globals().setdefault(name, checker)
 
 
 class CUDAAccelerator(TorchAccelerator):
     name = "cuda"
-    weight_checker_worker = f"{__name__}.{_WEIGHT_CHECKER_WORKER}" if torch.version.hip is None else None
     device_type = "cuda"
     communication_backend_name = "nccl"
 
@@ -53,3 +38,15 @@ class CUDAAccelerator(TorchAccelerator):
         if capability == "requires_cpu_initialization":
             return torch.version.hip is not None
         return super().supports(capability)
+
+    @classmethod
+    def weight_transfer_backend(cls, transport: str) -> str:
+        if transport == "sparse":
+            return "sparse_nccl"
+        return super().weight_transfer_backend(transport)
+
+    @classmethod
+    def weight_transfer_init_info_qualname(cls, transport: str) -> str:
+        if transport == "sparse":
+            return "vllm.distributed.weight_transfer.sparse_nccl_engine.SparseNCCLTrainerInitInfo"
+        return super().weight_transfer_init_info_qualname(transport)

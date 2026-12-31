@@ -96,12 +96,19 @@ SUITES = {
     "smk": [
         Case("test_delta_disk_weight_update_npu.py", A3_4),
         Case("test_qwen3_4B_npu.py", A3_8),
-        Case("test_qwen3_4B_npu.py", A5_8),
+        Case("test_qwen3_4B_npu.py", A5_8, "--sparse-ppo"),
+        # Online draft training: real public draft checkpoints, 3 rounds each,
+        # ending with an automated draft-update evidence check.
+        Case("test_qwen3_4B_external_draft.py", A3_8, "npu eagle3"),
+        Case("test_qwen3_4B_external_draft.py", A3_8, "npu dspark"),
         Case("test_qwen3_30B_A3B_npu.py", A3_16),
         Case("test_qwen3_vl_8B_npu.py", A3_8),
+        Case("test_qwen3_30B_A3B_sparse_hccl_npu.py", A5_8),
+        Case("test_qwen3_30B_A3B_sparse_hccl_npu.py", A5_8, "--offload-train"),
         Case("test_glm4.7_30B_A3B_npu.py", A3_16),
         # 35B convert plus the first rollout does not fit in the default 180 minutes.
         Case("test_qwen3.6_35B_A3B_npu.py", A3_16, timeout_in_minutes=360),
+        Case("test_qwen3.5_35B_A3B_pd_npu.py", A3_8, timeout_in_minutes=360),
         Case(
             "test_qwen3_moe_weight_checker.py",
             A5_4,

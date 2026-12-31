@@ -9,27 +9,10 @@ from __future__ import annotations
 
 import abc
 import os
-from functools import cached_property
+from collections.abc import Mapping
 from typing import Any
-from uuid import uuid4
 
 import torch
-
-
-class WeightCheckerWorkerMixin:
-    """Attach a VIME worker identity to the native checksum response."""
-
-    @cached_property
-    def _vime_worker_id(self) -> str:
-        return uuid4().hex
-
-    def compute_weight_checksums(self) -> dict[str, str]:
-        from vime.backends.vllm_utils.weight_checker import NATIVE_WORKER_ID_PREFIX
-
-        checksums = super().compute_weight_checksums()
-        rank = self._weight_checksum_prefix().removesuffix(":")
-        checksums[NATIVE_WORKER_ID_PREFIX + rank] = self._vime_worker_id
-        return checksums
 
 
 class Accelerator(abc.ABC):
@@ -38,7 +21,6 @@ class Accelerator(abc.ABC):
     name: str
     device_type: str
     communication_backend_name: str
-    weight_checker_worker: str | None = None
 
     @abc.abstractmethod
     def is_available(self) -> bool:
@@ -187,7 +169,9 @@ class Accelerator(abc.ABC):
 
         ``ipc`` is a colocated handoff between processes sharing one device;
         ``distributed`` is a collective between separate trainer and engine
-        groups. A backend that registers different names overrides this.
+        groups. ``sparse`` is an opt-in checkpoint-coordinate delta transport;
+        CUDA and NPU advertise it explicitly, so other backends fail early.
+        A backend that registers different names overrides this.
         """
         names = {"ipc": "ipc", "distributed": "nccl"}
         if transport not in names:
@@ -229,6 +213,24 @@ class Accelerator(abc.ABC):
         if transport not in names:
             raise ValueError(f"Unknown weight transport: {transport!r}")
         return names[transport]
+
+    @classmethod
+    def vllm_pd_config(
+        cls,
+        worker_type: str,
+        bootstrap_port: int | None,
+        parallel_config: Mapping[str, Any],
+    ) -> tuple[dict[str, Any], int | None]:
+        """Return the vLLM KV-transfer config and bootstrap port for a PD worker."""
+        if worker_type == "prefill":
+            assert bootstrap_port is not None, "Prefill requires disaggregation_bootstrap_port"
+        role = {"prefill": "kv_producer", "decode": "kv_consumer"}[worker_type]
+        return {"kv_connector": "MooncakeConnector", "kv_role": role}, bootstrap_port
+
+    @classmethod
+    def vllm_pd_router_kv_connector(cls, default: str) -> str:
+        """Return the PD router KV connector for this backend."""
+        return default
 
     ray_device_key = "GPU"
     """The Ray resource name this accelerator is advertised and scheduled under.

@@ -22,6 +22,7 @@ import os
 import shlex
 import subprocess
 
+
 GPU_QUEUE = "mithril-h100-pool"
 CI_IMAGE = os.environ.get("VIME_CI_IMAGE", "vllm/vime:latest")
 HF_HOME = "/root/.cache/huggingface"
@@ -39,6 +40,7 @@ SUITES = {
         ("test_vllm_config_mixed_offload_ft.py", 8, "", {}),
     ],
     "megatron": [
+        ("test_sparse_weight_sync.py", 4, "-s", {"VIME_ACCELERATOR": "cuda"}),
         ("test_qwen3_moe_weight_checker.py", 3, "", {"VIME_ACCELERATOR": "cuda"}),
         (
             "test_qwen3_moe_weight_checker.py",
@@ -62,6 +64,7 @@ SUITES = {
         ("test_qwen3_30B_A3B_r3.py", 8, "", {"ENABLE_EVAL": "0"}),
         ("test_qwen3_4B_ppo.py", 8, "", {"ENABLE_EVAL": "0"}),
         ("test_qwen3_4B_ppo_disaggregate.py", 8, "", {"ENABLE_EVAL": "0"}),
+        ("test_qwen3_4B_ppo_disaggregate.py", 4, "--sparse-ppo", {"ENABLE_EVAL": "0"}),
         ("test_qwen3_4B_ppo_train_critic_only.py", 8, "", {"ENABLE_EVAL": "0"}),
         ("test_ppo_logprob_entropy_gpu.py", 2, "", {}),
         ("test_vllm_top_p_copy.py", 1, "", {}),
@@ -72,6 +75,9 @@ SUITES = {
         ("test_moonlight_16B_A3B.py", 8, "", {"ENABLE_EVAL": "0"}),
         ("test_moonlight_16B_A3B_r3.py", 8, "", {"ENABLE_EVAL": "0"}),
         ("test_mimo_7B_mtp_only_grad.py", 8, "", {}),
+        # Online external draft training.
+        ("test_qwen3_4B_external_draft.py", 8, "cuda eagle3", {}),
+        ("test_qwen3_4B_external_draft.py", 8, "cuda dspark", {}),
         ("test_qwen2.5_0.5B_debug_rollout_then_train.py", 8, "", {}),
         ("test_straw_checkpoint_rewind.py", 4, "", {}),
         ("test_qwen2.5_0.5B_opd_vllm.py", 8, "", {}),
@@ -195,7 +201,7 @@ def gpu_step(suite: str, test_file: str, num_gpus: int, extra_args: str, env: di
             'export GITHUB_COMMIT_NAME="${BUILDKITE_COMMIT}_${PR}"',
             'ulimit -n "$(ulimit -Hn)"',
             'echo "RLIMIT_NOFILE=$(ulimit -Sn)/$(ulimit -Hn)"',
-            "pip install -e . --no-deps --break-system-packages",
+            "bash .buildkite/scripts/update-cuda-environment.sh || exit 1",
             *(
                 ["export VIME_AGENT_TEST_CACHE=$HF_HOME/agent-e2e/cache", "source tests/ci/setup_agent_e2e.sh"]
                 if agent_e2e

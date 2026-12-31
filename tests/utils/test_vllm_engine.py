@@ -43,6 +43,7 @@ def _patch_vllm_server_fields(monkeypatch):
                 "per_request_spec_decode_metrics",
                 "max_num_seqs",
                 "kv_transfer_config",
+                "weight_transfer_config",
                 "logprobs_mode",
             }
         ),
@@ -401,6 +402,42 @@ def test_compute_server_args_applies_worker_type_and_bootstrap_port(vllm_args):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("worker_type, role", [("prefill", "kv_producer"), ("decode", "kv_consumer")])
+def test_compute_server_args_selects_pd_connector_per_accelerator(vllm_args, monkeypatch, worker_type, role):
+    vllm_args.rollout_external = False
+    vllm_args.rollout_num_gpus_per_engine = 8
+    overrides = {
+        "pipeline_parallel_size": 2,
+        "prefill_context_parallel_size": 2,
+        "data_parallel_size": 2,
+    }
+    results = {}
+    for device in ("cuda", "npu"):
+        monkeypatch.setenv("VIME_ACCELERATOR", device)
+        monkeypatch.setattr(mod.accelerator, "_ACCELERATOR", None)
+        server_args, _ = mod._compute_server_args(
+            vllm_args,
+            rank=0,
+            dist_init_addr=None,
+            host="127.0.0.1",
+            port=8000,
+            worker_type=worker_type,
+            disaggregation_bootstrap_port=12345,
+            vllm_overrides=overrides,
+        )
+        results[device] = (
+            server_args["kv_transfer_config"],
+            server_args["_disaggregation_bootstrap_port"],
+        )
+
+    assert results["cuda"] == ({"kv_connector": "MooncakeConnector", "kv_role": role}, 12345)
+    assert results["npu"] == (
+        {"kv_connector": "MooncakePullConnector", "kv_role": role, "kv_port": 12345},
+        12345 + 8,
+    )
+
+
+@pytest.mark.unit
 def test_compute_server_args_allows_mooncake_group_override(vllm_args):
     config = {
         "kv_connector": "MooncakeConnector",
@@ -592,7 +629,12 @@ def test_compute_server_args_model_path_override_wins(vllm_args, monkeypatch):
 
 
 @pytest.mark.unit
-def test_compute_server_args_external_check_fields_skip_orchestration_fields(vllm_args):
+@pytest.mark.parametrize("platform,backend", [("cuda", "nccl"), ("npu", "hccl")])
+def test_compute_server_args_external_check_fields_skip_orchestration_fields(
+    vllm_args, monkeypatch, platform, backend
+):
+    monkeypatch.setattr(mod.accelerator, "_ACCELERATOR", None)
+    monkeypatch.setenv("VIME_ACCELERATOR", platform)
     sa, check_fields = mod._compute_server_args(vllm_args, rank=0, dist_init_addr=None, host="127.0.0.1", port=8000)
     assert "model" not in check_fields
     assert "host" not in check_fields
@@ -600,7 +642,47 @@ def test_compute_server_args_external_check_fields_skip_orchestration_fields(vll
     assert "nnodes" in check_fields
     assert "node_rank" in check_fields
     assert "weight_transfer_config" in check_fields
-    assert sa["weight_transfer_config"] == {"backend": "nccl"}
+    assert sa["weight_transfer_config"] == {"backend": backend}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("platform,backend", [("cuda", "sparse_nccl"), ("npu", "sparse_hccl")])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_compute_server_args_selects_sparse_receiver(vllm_args, monkeypatch, platform, backend, explicit):
+    monkeypatch.setattr(mod.accelerator, "_ACCELERATOR", None)
+    monkeypatch.setenv("VIME_ACCELERATOR", platform)
+    vllm_args.update_weight_mode = "delta"
+    vllm_args.update_weight_transport = "sparse"
+    server_args, check_fields = mod._compute_server_args(
+        vllm_args,
+        rank=0,
+        dist_init_addr=None,
+        host="127.0.0.1",
+        port=8000,
+        vllm_overrides={"weight_transfer_config": {"backend": backend}} if explicit else None,
+    )
+    assert "weight_transfer_config" in check_fields
+    assert server_args["weight_transfer_config"] == {"backend": backend}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "platform,override", [("cuda", {"backend": "nccl"}), ("npu", {"backend": "sparse_nccl"}), ("cuda", None)]
+)
+def test_sparse_receiver_rejects_conflicting_group_config(vllm_args, monkeypatch, platform, override):
+    monkeypatch.setattr(mod.accelerator, "_ACCELERATOR", None)
+    monkeypatch.setenv("VIME_ACCELERATOR", platform)
+    vllm_args.update_weight_mode = "delta"
+    vllm_args.update_weight_transport = "sparse"
+    with pytest.raises(ValueError, match=r"weight_transfer_config\.backend"):
+        mod._compute_server_args(
+            vllm_args,
+            rank=0,
+            dist_init_addr=None,
+            host="127.0.0.1",
+            port=8000,
+            vllm_overrides={"weight-transfer-config": override},
+        )
 
 
 @pytest.mark.unit
@@ -703,36 +785,14 @@ def test_compute_server_args_adds_sleep_mode_for_offload_rollout(vllm_args):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    "device,checker_cls",
-    [
-        ("cuda", "vime.utils.accelerator.cuda.CudaWeightCheckerWorker"),
-        ("npu", "vime.utils.accelerator.npu.AscendWeightCheckerWorker"),
-    ],
-)
-@pytest.mark.parametrize(
-    "enabled,external,worker",
-    [(True, False, "auto"), (False, False, "auto"), (True, True, "auto"), (True, False, "user.Worker")],
-)
-def test_compute_server_args_selects_checksum_worker(
-    vllm_args, monkeypatch, device, checker_cls, enabled, external, worker
-):
-    monkeypatch.setenv("VIME_ACCELERATOR", device)
-    monkeypatch.setattr(mod.accelerator, "_ACCELERATOR", None)
+@pytest.mark.parametrize("worker", ["auto", "user.Worker"])
+def test_weight_checker_preserves_worker_cls(vllm_args, monkeypatch, worker):
     monkeypatch.setattr(mod, "_VLLM_SERVER_FIELDS", {"worker_cls"})
-    vllm_args.check_weight_update_equal = enabled
-    vllm_args.rollout_external = external
+    vllm_args.check_weight_update_equal = True
     server_args, _ = mod._compute_server_args(
         vllm_args, rank=0, dist_init_addr=None, host="127.0.0.1", port=8000, vllm_overrides={"worker_cls": worker}
     )
-    expected = checker_cls if enabled and not external and worker == "auto" else worker
-    assert server_args["worker_cls"] == expected
-
-
-@pytest.mark.unit
-def test_cpu_launcher_selects_default_cuda_checksum_worker(monkeypatch):
-    monkeypatch.setattr(mod.accelerator, "_describing_backend", lambda: mod.accelerator.Accelerator)
-    assert mod.accelerator.weight_checker_worker_qualname() == mod.accelerator.CUDAAccelerator.weight_checker_worker
+    assert server_args["worker_cls"] == worker
 
 
 @pytest.mark.unit
@@ -1355,19 +1415,16 @@ def test_check_weights_worker_rank_skips_http(vllm_engine, monkeypatch, action):
 
 
 @pytest.mark.unit
-def test_weight_checker_uses_native_snapshots_for_configured_ascend_worker(vllm_engine, monkeypatch):
-    from vime.backends.vllm_utils.weight_checker import NATIVE_WORKER_ID_PREFIX
-
+def test_weight_checker_uses_native_checksum_reset_and_compare(vllm_engine, monkeypatch):
     rank = "dp0:pp0:pcp0:tp0"
     name = f"{rank}:model.weight"
-    marker = NATIVE_WORKER_ID_PREFIX + rank
     monkeypatch.setattr(mod, "get_server_info", lambda *args, **kwargs: {})
     monkeypatch.setattr(mod.requests, "get", lambda *args, **kwargs: _MockResponse(json_data={"is_paused": True}))
     post = Mock(
         side_effect=[
-            _MockResponse(json_data={"checksums": {name: "a" * 64, marker: "1" * 32}}),
+            _MockResponse(json_data={"checksums": {name: "a" * 64}}),
             _MockResponse(json_data={"status": "reset"}),
-            _MockResponse(json_data={"checksums": {name: "a" * 64, marker: "1" * 32}}),
+            _MockResponse(json_data={"match": True, "mismatches": []}),
         ]
     )
     monkeypatch.setattr(mod.requests, "post", post)
@@ -1375,15 +1432,13 @@ def test_weight_checker_uses_native_snapshots_for_configured_ascend_worker(vllm_
     ranks = vllm_engine.get_weight_check_info()["rank_prefixes"]
     assert ranks == [rank]
     baseline = vllm_engine.check_weights("checksum", expected_ranks=ranks)
-    assert baseline.rank_prefixes == (rank,)
-    assert baseline.checksums == {name: "a" * 64}
-    assert baseline.worker_ids == {rank: "1" * 32}
+    assert baseline == {name: "a" * 64}
     assert vllm_engine.check_weights("reset") is None
     assert vllm_engine.check_weights("compare", baseline=baseline) is None
     assert [request.kwargs["json"] for request in post.call_args_list] == [
         {"action": "checksum"},
         {"action": "reset"},
-        {"action": "checksum"},
+        {"action": "compare", "baseline": {name: "a" * 64}},
     ]
 
 

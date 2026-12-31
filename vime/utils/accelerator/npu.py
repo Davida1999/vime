@@ -7,26 +7,13 @@ Importing this module never imports ``torch_npu``. The runtime bootstrap in
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from glob import glob
 from typing import Any
 
 import torch
 
-from .base import WeightCheckerWorkerMixin
 from .torch_accelerator import TorchAccelerator
-
-_WEIGHT_CHECKER_WORKER = "AscendWeightCheckerWorker"
-
-
-def __getattr__(name: str) -> type:
-    """Load the native Worker when vLLM resolves the configured class name."""
-    if name != _WEIGHT_CHECKER_WORKER:
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-    from vllm_ascend.worker.worker import NPUWorker
-
-    checker = type(name, (WeightCheckerWorkerMixin, NPUWorker), {"__module__": __name__})
-    return globals().setdefault(name, checker)
 
 
 def npu_module() -> Any:
@@ -61,7 +48,6 @@ def is_npu_available() -> bool:
 
 class NPUAccelerator(TorchAccelerator):
     name = "npu"
-    weight_checker_worker = f"{__name__}.{_WEIGHT_CHECKER_WORKER}"
     device_type = "npu"
     communication_backend_name = "hccl"
 
@@ -94,7 +80,7 @@ class NPUAccelerator(TorchAccelerator):
 
     @classmethod
     def weight_transfer_backend(cls, transport: str) -> str:
-        names = {"ipc": "npu_ipc", "distributed": "hccl"}
+        names = {"ipc": "npu_ipc", "distributed": "hccl", "sparse": "sparse_hccl"}
         if transport not in names:
             raise ValueError(f"Unknown weight transport: {transport!r}")
         return names[transport]
@@ -104,6 +90,7 @@ class NPUAccelerator(TorchAccelerator):
         names = {
             "ipc": "vime_plugins.ascend.weight_transfer.npu_ipc_trainer_init_info",
             "distributed": "vime_plugins.ascend.weight_transfer.hccl_trainer_init_info",
+            "sparse": "vime_plugins.ascend.weight_transfer.sparse_hccl_trainer_init_info",
         }
         if transport not in names:
             raise ValueError(f"Unknown weight transport: {transport!r}")
@@ -112,6 +99,32 @@ class NPUAccelerator(TorchAccelerator):
     @classmethod
     def device_env_qualname(cls) -> str:
         return "vime_plugins.ascend.device_env"
+
+    @classmethod
+    def vllm_pd_config(
+        cls,
+        worker_type: str,
+        bootstrap_port: int | None,
+        parallel_config: Mapping[str, Any],
+    ) -> tuple[dict[str, Any], int]:
+        assert bootstrap_port is not None, "Ascend PD workers require disaggregation_bootstrap_port"
+        role = {"prefill": "kv_producer", "decode": "kv_consumer"}[worker_type]
+        slots = 1
+        for key in (
+            "tensor_parallel_size",
+            "data_parallel_size",
+            "pipeline_parallel_size",
+            "prefill_context_parallel_size",
+        ):
+            slots *= int(parallel_config.get(key) or 1)
+        config = {"kv_connector": "MooncakePullConnector", "kv_role": role, "kv_port": bootstrap_port}
+        return config, bootstrap_port + slots
+
+    @classmethod
+    def vllm_pd_router_kv_connector(cls, default: str) -> str:
+        # Ascend PD's pull transport serves ZMQ bootstrap on the engine port,
+        # which the mooncake router's HTTP bootstrap cannot query.
+        return "nixl"
 
     def _module(self) -> Any:
         module = npu_module()

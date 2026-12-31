@@ -243,6 +243,7 @@ steps:
             tests/test_reloadable_process_group_megatron_bindings.py \
             tests/test_rollout_buffer_order.py \
             tests/test_rollout_data_utils.py \
+            tests/test_rollout_ignore_eos.py \
             tests/test_rollout_metrics.py \
             tests/test_rollout_sample_hooks.py \
             tests/test_vllm_rollout.py \
@@ -255,7 +256,20 @@ steps:
             tests/test_update_weight_factory.py \
             tests/test_vllm_server_control.py \
             tests/test_vllm_runtime.py \
-            tests/observability/test_trace_utils.py; do
+            tests/observability/test_trace_utils.py \
+            tests/speculative_training/test_config.py \
+            tests/speculative_training/test_feature_schema.py \
+            tests/speculative_training/test_feature_collector.py \
+            tests/speculative_training/test_eagle3_backend.py \
+            tests/speculative_training/test_eagle3_factory.py \
+            tests/speculative_training/test_dspark_backend.py \
+            tests/speculative_training/test_dspark_factory.py \
+            tests/speculative_training/test_draft_trainer_helpers.py \
+            tests/speculative_training/test_draft_group.py \
+            tests/speculative_training/test_weight_source_metadata.py \
+            tests/speculative_training/test_precision.py \
+            tests/speculative_training/test_draft_stage_metrics.py \
+            tests/speculative_training/test_weight_manifest.py; do
             python -m pytest "$$test_file"
           done
         '

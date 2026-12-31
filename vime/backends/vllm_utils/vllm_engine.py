@@ -23,17 +23,12 @@ from vime.backends.vllm_utils.runtime import (
     terminate_server_process,
 )
 from vime.backends.vllm_utils.server_control import register_worker, unregister_worker
-from vime.backends.vllm_utils.weight_checker import (
-    WeightCheckBaseline,
-    expected_rank_prefixes,
-    unpack_native_checksums,
-    validate_checksums,
-    validate_worker_ids,
-)
+from vime.backends.vllm_utils.weight_checker import expected_rank_prefixes, validate_checksums
 from vime.ray.ray_actor import RayActor
 from vime.utils import accelerator, device_env
 from vime.utils.http_utils import _wrap_ipv6, get_host_info
 from vime.utils.model_config import vllm_model_config_overrides
+from vime.utils.weight_sync import normalize_weight_transport
 
 logger = logging.getLogger(__name__)
 
@@ -465,8 +460,8 @@ class VLLMEngine(RayActor):
         action: Literal["checksum", "reset", "compare"],
         *,
         expected_ranks: Sequence[str] | None = None,
-        baseline: WeightCheckBaseline | None = None,
-    ) -> WeightCheckBaseline | None:
+        baseline: dict[str, str] | None = None,
+    ) -> dict[str, str] | None:
         """Return a validated baseline, or raise if the requested check fails."""
         if self.node_rank != 0:
             return None
@@ -480,31 +475,27 @@ class VLLMEngine(RayActor):
             return None
         if action == "checksum":
             if expected_ranks is None:
-                raise ValueError("Weight checker checksum requires the expected ranks")
-            return self._weight_check_snapshot(expected_ranks, timeout)
+                raise ValueError("Weight checker requires the expected ranks")
+            response = self._make_request("weight_checker", {"action": "checksum"}, timeout=timeout)
+            return validate_checksums(response, expected_ranks)
 
-        if baseline is None:
+        if not baseline:
             raise ValueError("Weight checker compare requires a baseline")
-        current = self._weight_check_snapshot(baseline.rank_prefixes, timeout)
-        if current.worker_ids != baseline.worker_ids:
-            raise ValueError("weight checker worker instances changed after taking the baseline")
-        mismatches = sorted(
-            key
-            for key in current.checksums.keys() | baseline.checksums.keys()
-            if current.checksums.get(key) != baseline.checksums.get(key)
-        )
+        response = self._make_request("weight_checker", {"action": "compare", "baseline": baseline}, timeout=timeout)
+        if not isinstance(response, dict):
+            raise ValueError(f"Invalid weight checker compare response {response!r}")
+        matched = response.get("match")
+        mismatches = response.get("mismatches")
+        if (
+            not isinstance(matched, bool)
+            or not isinstance(mismatches, list)
+            or not all(isinstance(key, str) and key for key in mismatches)
+            or matched == bool(mismatches)
+        ):
+            raise ValueError(f"Invalid weight checker compare response {response!r}")
         if mismatches:
             raise ValueError(f"mismatches={mismatches}")
         return None
-
-    def _weight_check_snapshot(self, expected_ranks: Sequence[str], timeout: float) -> WeightCheckBaseline:
-        response = self._make_request("weight_checker", {"action": "checksum"}, timeout=timeout)
-        state = unpack_native_checksums(response)
-        return WeightCheckBaseline(
-            rank_prefixes=tuple(expected_ranks),
-            checksums=validate_checksums(state, expected_ranks),
-            worker_ids=validate_worker_ids(state, expected_ranks),
-        )
 
     def get_weight_check_info(self) -> dict | None:
         if self.node_rank != 0:
@@ -846,20 +837,21 @@ def _compute_server_args(
         if node_rank != 0:
             kwargs["headless"] = True
 
-    if worker_type == "prefill":
-        assert (
-            disaggregation_bootstrap_port is not None
-        ), "disaggregation_bootstrap_port must be set for prefill worker"
+    if worker_type in ("prefill", "decode"):
+        if worker_type == "prefill":
+            assert (
+                disaggregation_bootstrap_port is not None
+            ), "disaggregation_bootstrap_port must be set for prefill worker"
         if not args.rollout_external:
-            kwargs["kv_transfer_config"] = {
-                "kv_connector": "MooncakeConnector",
-                "kv_role": "kv_producer",
+            parallel_config = {
+                "tensor_parallel_size": tp,
+                "data_parallel_size": dp,
+                "pipeline_parallel_size": pp,
+                "prefill_context_parallel_size": pcp,
             }
-    elif worker_type == "decode" and not args.rollout_external:
-        kwargs["kv_transfer_config"] = {
-            "kv_connector": "MooncakeConnector",
-            "kv_role": "kv_consumer",
-        }
+            kwargs["kv_transfer_config"], disaggregation_bootstrap_port = accelerator.vllm_pd_config(
+                worker_type, disaggregation_bootstrap_port, parallel_config
+            )
 
     if ec_transfer_override is not None and worker_type in ("encoder", "regular", "prefill"):
         kwargs["ec_transfer_config"] = {
@@ -889,9 +881,11 @@ def _compute_server_args(
     ):
         kwargs["max_model_len"] = args.rollout_max_context_len
 
-    kwargs["weight_transfer_config"] = {
-        "backend": accelerator.weight_transfer_backend("ipc" if args.colocate else "distributed")
-    }
+    transport = "ipc" if args.colocate else "distributed"
+    if normalize_weight_transport(getattr(args, "update_weight_transport", "nccl")) == "sparse":
+        transport = "sparse"
+    weight_backend = accelerator.weight_transfer_backend(transport)
+    kwargs["weight_transfer_config"] = {"backend": weight_backend}
 
     if worker_type == "encoder":
         # vLLM EPD producers have no language-model KV cache groups. Prefix
@@ -934,15 +928,13 @@ def _compute_server_args(
         if "model_path" in vllm_overrides:
             kwargs["model"] = str(vllm_overrides["model_path"])
 
-    if (
-        getattr(args, "check_weight_update_equal", False)
-        and not args.rollout_external
-        and worker_type != "encoder"
-        and kwargs.get("worker_cls") in (None, "auto")
-    ):
-        checker_worker = accelerator.weight_checker_worker_qualname()
-        if checker_worker is not None:
-            kwargs["worker_cls"] = checker_worker
+    if transport == "sparse":
+        config = kwargs["weight_transfer_config"]
+        if not isinstance(config, dict) or config.get("backend") != weight_backend:
+            raise ValueError(
+                f"Sparse updates require weight_transfer_config.backend={weight_backend!r} on rollout rank {rank}. "
+                "Remove the conflicting weight_transfer_config override from --vllm-config."
+            )
 
     speculative = kwargs.get("speculative_config")
     if (

@@ -56,6 +56,26 @@ Specifically, vime currently provides the following parameters for separate debu
 
     The version-2 payload mirrors the rollout debug dump: a top-level `samples` list holds one dict per training sample (`sample_index`, `data_parallel_rank`, and its per-sample fields such as `tokens`, `log_probs`, `advantages`), sorted by `sample_index` so it lines up one-to-one with the rollout dump's `samples` (join on `sample_index` ↔ the rollout side's `index`). A parallel `dp_shards` key preserves the DP/micro-batch layout — each entry records `rank`, `data_parallel_rank`, that shard's `sample_indices`, and the DP-local schedule (`micro_batch_indices`, `num_microbatches`, `global_batch_sizes`) — without duplicating any per-sample tensor. Whole-batch fields such as `raw_reward` are stored once at the top level. If any sample lacks a `sample_index` (custom rollouts that build fresh `Sample` objects leave it `None`), the samples stay in DP-gather order and a warning is logged. With or without CP, response-token fields use the same full-response format. In configs that skip the separate actor log-prob recompute (`can_reuse_log_probs_in_loss` or `--use-rollout-logprobs`), the actor `log_probs` are snapshotted from the training forward itself (keyed by rollout position, at no extra forward), so the dump still carries them.
 
+## Replay a fixed decode sequence
+
+Add `metadata.trace_replay` to a text row in the rollout JSONL file. Use the exact input and output token IDs recorded with the model and tokenizer. The default rollout sends the recorded input IDs directly to vLLM.
+
+```json
+{"prompt":"Original prompt","metadata":{"trace_replay":{"prompt_token_ids":[151644,8948,198],"decode_token_ids":[444,2210,13]}}}
+```
+
+Start Vime with `--vllm-enable-trace-replay`, `--prompt-data /path/to/replay.jsonl` and `--input-key prompt`. The default metadata key is `metadata`. The rollout response budget must cover the complete output sequence and the engine context must fit the input and output together. For Vime-managed engines, you can also set `enable_trace_replay: true` in the target group’s `overrides` under `--vllm-config`. For an external engine, enable Model Runner V2 and start vLLM with `--enable-trace-replay` and the `/inference/v1/generate` endpoint enabled.
+
+The default non-streaming rollout checks the returned token IDs and logprobs before appending them to the sample. A completed replay may have `finish_reason="length"`, which Vime records as `TRUNCATED`. A replay can therefore count toward the truncation ratio even when every recorded token was returned. Prompt-length filtering uses the recorded prompt token IDs for replay samples. Rows without replay metadata use ordinary generation.
+
+Use complete text requests with partial rollout, score centering and speculative decoding disabled. To compare raw model probabilities, set `logprobs_mode: raw_logprobs` in the engine group's `overrides` in [vLLM Config](../advanced/vllm-config.md). For a run focused on inference diagnostics, use `--debug-rollout-only` with `--save-debug-rollout-data` to inspect the resulting tokens and scores.
+
+### Stream replay output
+
+Set `--custom-generate-function-path vime.rollout.vllm_streaming_rollout.generate_streaming` to receive replay results over SSE. Send the complete `prompt_token_ids` and `decode_token_ids` in one request. Vime checks the tokens and logprobs as each output chunk arrives and saves the sample after the replay completes.
+
+Streaming replay does not retry automatically. An HTTP error or interrupted connection fails the request. Use the default non-streaming rollout if you need automatic retries for transient errors.
+
 ## INT4 / Compressed-Tensors Quantization Checkpoint Issues
 
 When using INT4-quantized models (e.g., `compressed-tensors` with `W4A16`), the checkpoint's `config.json` contains a `quantization_config.ignore` list that specifies which parameters should **not** be quantized. During online weight updates (Megatron → vLLM), vime also reads this ignore list to decide which parameters to INT4-quantize. An incorrect ignore list can cause silent errors:
@@ -102,12 +122,9 @@ When using INT4-quantized models (e.g., `compressed-tensors` with `W4A16`), the 
 
 Add `--check-weight-update-equal` to the training launch to check the first weight sync into newly created serving engines. Initialize training and inference from the same logical checkpoint. Each updatable engine is paused, its target-model parameter SHA-256 digests are saved, and its parameters are zeroed through vLLM's `/weight_checker`. After the first complete weight update, every engine is compared against its own baseline before rollout resumes.
 
-The serving worker hashes the parameter bytes using vLLM’s checksum utility. VIME stores the baseline and compares each digest after the update. Errors include the engine endpoint and keys of the form `dp0:pp0:pcp0:tp0:<tensor_name>`. The checker covers the first model selected for weight updates. Frozen reference and reward models retain their weights. A parameter that is already all zero in the baseline can still match if the update omits it, because reset leaves its bytes unchanged.
+The serving worker hashes the parameter bytes using vLLM’s checksum utility. VIME validates rank coverage and saves each engine’s baseline. After the update, VIME sends that baseline to the same engine for comparison through vLLM’s `/weight_checker` endpoint. Errors include the engine endpoint and keys of the form `dp0:pp0:pcp0:tp0:<tensor_name>`. The checker covers the first model selected for weight updates. Frozen reference and reward models retain their weights. A parameter that is already all zero in the baseline can still match if the update omits it, because reset leaves its bytes unchanged.
 
-Use the CUDA environment from `docker/Dockerfile` or follow the [Ascend NPU setup guide](../platform_support/npu_tutorial.md). Managed engines using the default worker select the matching checker worker when the flag is enabled. For external engines, install this VIME revision in the serving interpreter, set `VLLM_SERVER_DEV_MODE=1`, pass `--enable-scale-out`, and set `--worker-cls` to the corresponding class:
-
-- CUDA: `vime.utils.accelerator.cuda.CudaWeightCheckerWorker`
-- Ascend: `vime.utils.accelerator.npu.AscendWeightCheckerWorker`
+Use the CUDA environment from `docker/Dockerfile` or follow the [Ascend NPU setup guide](../platform_support/npu_tutorial.md). Use a serving backend that supports the native `/weight_checker` `checksum`, `reset`, and `compare` actions. For external engines, set `VLLM_SERVER_DEV_MODE=1` and pass `--enable-scale-out`. Keep the same workers running throughout the check. Reloading the initial checkpoint after reset can mask an incomplete update.
 
 Run `VIME_ACCELERATOR=cuda python tests/test_qwen3_moe_weight_checker.py` on three CUDA GPUs, or set `VIME_ACCELERATOR=npu` for Ascend. The shared test runs the worker protocol check and uses two Megatron EP ranks and one rollout device. It covers the first weight update and one training step with the checker enabled and with default startup. It also changes one serving checkpoint weight to verify that a mismatch is reported before generation or training starts.
 

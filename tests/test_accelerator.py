@@ -1,5 +1,4 @@
 import sys
-from importlib import import_module
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -528,46 +527,6 @@ def test_backend_overrides_resolve_without_a_local_device(monkeypatch, no_local_
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    "device,native_module_name,native_class_name",
-    [
-        ("cuda", "vllm.v1.worker.gpu_worker", "Worker"),
-        ("npu", "vllm_ascend.worker.worker", "NPUWorker"),
-    ],
-)
-def test_weight_checker_loads_native_worker_on_class_lookup(
-    monkeypatch, device, native_module_name, native_class_name
-):
-    if device == "cuda" and accelerator.torch.version.hip is not None:
-        pytest.skip("CUDA weight checker is unavailable on ROCm")
-
-    monkeypatch.setenv("VIME_ACCELERATOR", device)
-    monkeypatch.setitem(sys.modules, "vllm.v1.worker.gpu_worker", None)
-    monkeypatch.setitem(sys.modules, "vllm_ascend.worker.worker", None)
-
-    qualname = accelerator.weight_checker_worker_qualname()
-    assert qualname is not None
-    module_name, class_name = qualname.rsplit(".", 1)
-    module = import_module(module_name)
-    monkeypatch.delitem(vars(module), class_name, raising=False)
-    with pytest.raises(ModuleNotFoundError, match=native_module_name):
-        getattr(module, class_name)
-
-    native_worker = type(native_class_name, (), {})
-    native_module = ModuleType(native_module_name)
-    setattr(native_module, native_class_name, native_worker)
-    monkeypatch.setitem(sys.modules, native_module_name, native_module)
-
-    try:
-        worker = getattr(module, class_name)
-        assert issubclass(worker, native_worker)
-        assert f"{worker.__module__}.{worker.__qualname__}" == qualname
-        assert getattr(module, class_name) is worker
-    finally:
-        vars(module).pop(class_name, None)
-
-
-@pytest.mark.unit
 def test_npu_hooks_resolve_through_shared_interfaces(monkeypatch, no_local_backend):
     from vime.backends import megatron_lifecycle
     from vime.ray import resources
@@ -609,3 +568,53 @@ def test_function_factory_requires_runtime_selection_before_describing_backend(m
     assert accelerator.get_accelerator() is selected
     assert resources.actor_options(1) == {"num_gpus": 1}
     assert calls == ["create"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("platform,backend", [("cuda", "sparse_nccl"), ("npu", "sparse_hccl")])
+def test_sparse_transport_description_is_lazy(monkeypatch, no_local_backend, platform, backend):
+    cls = accelerator.CUDAAccelerator if platform == "cuda" else accelerator.NPUAccelerator
+    accelerator.register_accelerator(platform, cls, lambda: False)
+    monkeypatch.setenv("VIME_ACCELERATOR", platform)
+    assert accelerator.weight_transfer_backend("sparse") == backend
+    assert backend in cls.weight_transfer_init_info_qualname("sparse")
+    assert accelerator._ACCELERATOR is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "cls,transport",
+    [
+        (accelerator.CUDAAccelerator, "sparse_hccl"),
+        (accelerator.NPUAccelerator, "sparse_nccl"),
+        (accelerator.MUSAAccelerator, "sparse"),
+        (accelerator.SUPAAccelerator, "sparse"),
+    ],
+)
+def test_sparse_unsupported_transports_fail_before_import(cls, transport):
+    for lookup in (cls.weight_transfer_backend, cls.weight_transfer_init_info_qualname):
+        with pytest.raises(ValueError, match="Unknown weight transport"):
+            lookup(transport)
+
+
+@pytest.mark.unit
+def test_sparse_npu_init_registers_vendor_engines_before_construction(monkeypatch):
+    from vime_plugins.ascend import weight_transfer
+
+    events = []
+    monkeypatch.setattr(weight_transfer, "_load_vllm_ascend", lambda: events.append("plugins"))
+    module = ModuleType("vllm_ascend.distributed.weight_transfer.sparse_hccl_engine")
+
+    def init_info(**kwargs):
+        assert events == ["plugins"]
+        events.append("init")
+        return SimpleNamespace(backend="sparse_hccl", **kwargs)
+
+    module.SparseHCCLTrainerInitInfo = init_info
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setenv("VIME_ACCELERATOR", "npu")
+    result = accelerator.weight_transfer_init_info(
+        "sparse", master_address="localhost", master_port=1234, world_size=3, rank=0
+    )
+    assert result.backend == "sparse_hccl" and result.world_size == 3
+    assert events == ["plugins", "init"]
